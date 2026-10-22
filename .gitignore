@@ -1,0 +1,4 @@
+# Track only the app; ignore images, reports and everything else in this folder
+/*
+!/.gitignore
+!/nf-core-simg-setup.run
