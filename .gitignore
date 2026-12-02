@@ -1,4 +1,6 @@
-# Track only the app; ignore images, reports and everything else in this folder
+# Track only the app and its docs; ignore images, reports and everything else in this folder
 /*
 !/.gitignore
 !/nf-core-simg-setup.run
+!/README.md
+!/LICENSE
