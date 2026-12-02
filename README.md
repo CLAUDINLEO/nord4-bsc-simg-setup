@@ -24,7 +24,7 @@ Get the Singularity images of an nf-core pipeline onto **Nord4**, the HPC cluste
 
 | Where | Needed | Recommended |
 | --- | --- | --- |
-| Laptop (Linux or WSL) | `bash` 4.4+, `whiptail`, `ssh`, `tar`, `curl`, `python3` | `rsync` |
+| Laptop (Linux or WSL) | `bash` 4.4+, `whiptail`, `ssh`, `tar`, `curl`, `python3` | `rsync`; `singularity` or `apptainer` for [registry-only images](#registry-only-images) |
 | Nord4 | `ssh`, `tar`, `find` | `rsync` |
 
 You also need a BSC account with SSH access to a Nord4 login node, and enough free disk on the laptop for the images (the app warns you if there is not).
@@ -55,10 +55,18 @@ The app takes you through seven screens. Screens that need your input say **INPU
 | 3 | Settings | Review the images folder on Nord4 and the download folder on the laptop. |
 | 4 | Scan | Read the `container` of every `modules/**/main.nf`, save the list to `<pipeline>_containers.tsv`, and compare it with the images already on Nord4. |
 | 5 | Select | Tick the images to download. Images missing on Nord4 are ticked already. |
-| 6 | Download | Download them to the laptop. Interrupted downloads resume; failed ones can be retried. |
+| 6 | Download | Download them to the laptop, or build them for [registry-only images](#registry-only-images). Interrupted downloads resume; failed ones can be retried. |
 | 7 | Upload | Copy them to the images folder on Nord4. Existing files are never overwritten. |
 
 At the end a report is shown and saved next to the images, as `<pipeline>_report_<date>.txt`.
+
+### Registry-only images
+
+Most nf-core modules give two containers: an `https://` link to a ready-made Singularity image, and a Docker reference. Some give only a registry reference, for example `community.wave.seqera.io/library/<tool>:<hash>`. There is nothing to download for those, so the app builds the image on the laptop with `singularity pull` (or `apptainer pull`) and uploads it like the others. A reference with no registry host, such as `nf-core/cellranger:9.0.1`, is pulled from `quay.io`, the nf-core default.
+
+The scan and the final report list these modules with a ⚠. Their size is unknown until they are built. If neither `singularity` nor `apptainer` is installed on the laptop, the scan warns you and those images fail to download; you can pull them on another machine instead.
+
+Modules whose container the app cannot read at all are listed separately as "check by hand".
 
 To connect, you can give a `user@host`, a host from `~/.ssh/config`, or an alias from `~/.bashrc` that runs `ssh`, for example:
 

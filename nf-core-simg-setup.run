@@ -11,7 +11,11 @@
 #   3 Settings   review the HPC images folder and the local download folder
 #   4 Scan       read the pipeline's modules/**/main.nf, build
 #                <pipeline>_containers.tsv (link, name) and compare it with
-#                the images already on the HPC
+#                the images already on the HPC. Modules whose container is
+#                only a registry reference (no https:// link, e.g.
+#                community.wave.seqera.io/library/x:hash in both branches) are
+#                flagged: their link is written as docker://<ref> and the image
+#                is built locally with 'singularity pull' (or apptainer)
 #   5 Select     tick the images to download (missing ones are pre-ticked)
 #   6 Download   download them to the local folder
 #   7 Upload     copy them to the HPC images folder (never overwrites)
@@ -50,7 +54,8 @@
 # The last host and folders used are remembered in
 # ~/.config/nf-core-simg-setup.conf and offered as defaults next time.
 #
-# Requirements: laptop: bash 4.4+, whiptail, ssh, tar, curl, python3 (rsync recommended)
+# Requirements: laptop: bash 4.4+, whiptail, ssh, tar, curl, python3 (rsync recommended;
+#                       singularity or apptainer for registry-only images)
 #               HPC:    ssh, tar, find (rsync recommended)
 
 set -uo pipefail
@@ -74,6 +79,7 @@ SSH_OPTS=() ALIAS_OPTS=() ALIAS_NOTE=""
 IMG_LINK=() IMG_NAME=() IMG_STATE=() IMG_SIZE=()
 TODO_IDX=() READY_IDX=() FAILED_IDX=()
 declare -A FAIL_REASON=()
+REGISTRY_LINES=() SKIPPED_LINES=()   # flagged by the scan, repeated in the report
 UPLOAD_NOTE="not started"
 
 H=20 W=76 LH=10
@@ -412,13 +418,14 @@ fetch_modules() {   # copy modules/**/main.nf from the HPC into $1
         | tar -xf - -C "$1"
 }
 
-parse_modules() {   # parse_modules <pipeline_dir> <output.tsv> <skipped.txt>
-    python3 -I - "$1" "$2" "$3" <<'PY'
+parse_modules() {   # parse_modules <pipeline_dir> <output.tsv> <skipped.txt> <registry.txt>
+    python3 -I - "$1" "$2" "$3" "$4" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-root, out, skipped_out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+root, out, skipped_out, registry_out = (Path(a) for a in sys.argv[1:5])
+REGISTRY_REF_RE = re.compile(r"^(docker://)?[\w.-]+(:\d+)?(/[\w.-]+)+(:[\w.-]+|@sha256:[0-9a-f]+)?$")
 start_re = re.compile(r"^\s*container\s+([\"'])", re.M)
 
 
@@ -445,13 +452,26 @@ def img_name(ref):
     return ref.replace("/", "-").replace(":", "-") + ".img"
 
 
-rows, skipped = {}, []
+rows, skipped, registry = {}, [], []
 for path in sorted(root.glob("modules/**/main.nf")):
     rel = path.relative_to(root)
     for quote, block in blocks(path.read_text(errors="replace")):
         lits = literals(quote, block)
         links = [x for x in lits if x.startswith("https://")]
         refs = [x for x in lits if not x.startswith("https://")]
+        # registry-only: no https:// link, every branch is the same registry
+        # reference (Nextflow would pull it with 'singularity pull docker://...')
+        if not links and len(set(refs)) == 1 and REGISTRY_REF_RE.match(refs[0]):
+            ref = refs[0]
+            bare = ref[len("docker://"):] if ref.startswith("docker://") else ref
+            host = bare.split("/")[0]
+            # no registry host (e.g. nf-core/cellranger:9.0.1): pull from quay.io,
+            # the nf-core default registry, but keep the name the scheme gives
+            pull = bare if ("." in host or ":" in host or host == "localhost") else "quay.io/" + bare
+            rows.setdefault(("docker://" + pull, img_name(ref)), []).append(str(rel))
+            note = "" if pull == bare else f", pulled from quay.io"
+            registry.append(f"{rel.parent}  ({ref}{note})")
+            continue
         if not links or len(links) != len(refs):
             skipped.append(f"{rel.parent}  ({' | '.join(lits)})")
             continue
@@ -464,10 +484,18 @@ with out.open("w") as fh:
     for link, name in sorted(rows, key=lambda r: r[1]):
         fh.write(f"{link}\t{name}\n")
 skipped_out.write_text("".join(s + "\n" for s in skipped))
+registry_out.write_text("".join(s + "\n" for s in registry))
 PY
 }
 
+is_registry_link() { [[ "$1" == docker://* ]]; }   # built with singularity pull, not curl
+
+sing_bin() {   # the local singularity/apptainer binary, empty if none
+    command -v singularity 2>/dev/null || command -v apptainer 2>/dev/null || true
+}
+
 remote_size() {   # download size in bytes from the HTTP headers (0 if unknown)
+    is_registry_link "$1" && { echo 0; return; }
     curl -sIL --max-time 20 "$1" 2>/dev/null | tr -d '\r' \
         | awk 'tolower($1) == "content-length:" { v = $2 } END { print v + 0 }'
 }
@@ -479,7 +507,7 @@ scan_work() {   # runs under a gauge: progress on stdout, results in $TMP_DIR
     fetch_modules "$TMP_DIR/pipeline" || return 1
 
     progress 30 "Reading the container of every module (modules/**/main.nf) ..."
-    parse_modules "$TMP_DIR/pipeline" "$LIST" "$TMP_DIR/skipped.txt" || return 1
+    parse_modules "$TMP_DIR/pipeline" "$LIST" "$TMP_DIR/skipped.txt" "$TMP_DIR/registry.txt" || return 1
 
     progress 45 "Listing the images already in $HOST:$IMAGES_DIR ..."
     rssh "ls -1 $(q "$IMAGES_DIR")" > "$TMP_DIR/present.txt" || return 1
@@ -498,7 +526,7 @@ scan_work() {   # runs under a gauge: progress on stdout, results in $TMP_DIR
 }
 
 step_scan() {
-    local title link name n_missing=0 missing_bytes=0 i skipped text
+    local title link name n_missing=0 missing_bytes=0 i skipped registry text
     title=$(step_title 4 'Scan the pipeline')
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pc-work.XXXXXX")
     LIST="$LOCAL_DIR/${PIPELINE}_containers.tsv"
@@ -524,7 +552,10 @@ step_scan() {
         IMG_SIZE+=("${size[$name]:-0}")
     done < "$LIST"
 
+    mapfile -t SKIPPED_LINES < "$TMP_DIR/skipped.txt"
+    mapfile -t REGISTRY_LINES < "$TMP_DIR/registry.txt"
     skipped=$(sed 's/^/  • /' "$TMP_DIR/skipped.txt")
+    registry=$(sed 's/^/  ⚠ /' "$TMP_DIR/registry.txt")
     text="Containers used by the modules of $PIPELINE:
 
   Images referenced          ${#IMG_NAME[@]}
@@ -533,9 +564,20 @@ step_scan() {
 
 Container list saved to:
   $LIST"
+    if [[ -n "$registry" ]]; then
+        text+="
+
+WARNING: modules with only a container-registry reference (no https://
+download link). Included in the list as docker://<ref>; the image is built
+on this laptop with 'singularity pull' (size unknown until built):
+$registry"
+        [[ -z "$(sing_bin)" ]] && text+="
+  ✖ neither singularity nor apptainer is installed here: these images will
+    fail to download. Install one, or pull them on another machine."
+    fi
     [[ -n "$skipped" ]] && text+="
 
-Modules without a downloadable image (not included):
+Modules without a downloadable image (not included, check by hand):
 $skipped"
 
     if (( n_missing == 0 )) && ! $ALL; then
@@ -569,7 +611,9 @@ step_select() {
         else
             items=()
             for i in "${order[@]}"; do
-                if [[ ${IMG_STATE[$i]} == missing ]]; then
+                if [[ ${IMG_STATE[$i]} == missing ]] && is_registry_link "${IMG_LINK[$i]}"; then
+                    desc="MISSING  registry"; on=ON
+                elif [[ ${IMG_STATE[$i]} == missing ]]; then
                     desc="MISSING  $(human "${IMG_SIZE[$i]}")"; on=ON
                 else
                     desc="on HPC"; on=$($ALL && echo ON || echo OFF)
@@ -614,7 +658,7 @@ Images missing on the HPC are ticked. Space ticks/unticks, Enter starts the down
 
 download_work() {   # runs under a gauge; results in $TMP_DIR/dl.tsv (status, index, detail)
     local res="$TMP_DIR/dl.tsv" total=0 done_bytes=0 n=${#TODO_IDX[@]} k=0
-    local i link name size dest pid cur pct
+    local i link name size dest pid cur pct sing
     declare -A from_link=()
     : > "$res"
     for i in "${TODO_IDX[@]}"; do total=$((total + ${IMG_SIZE[$i]:-0})); done
@@ -631,6 +675,28 @@ download_work() {   # runs under a gauge; results in $TMP_DIR/dl.tsv (status, in
                 printf 'copied\t%s\t%s\n' "$i" "$(basename "${from_link[$link]}")" >> "$res"
             else
                 printf 'failed\t%s\tcould not copy\n' "$i" >> "$res"
+            fi
+        elif is_registry_link "$link"; then
+            sing=$(sing_bin)
+            if [[ -z "$sing" ]]; then
+                printf 'failed\t%s\t%s\n' "$i" \
+                    "registry-only image: needs singularity or apptainer on this machine ($link)" >> "$res"
+            else
+                rm -f "$dest.part"
+                "$sing" pull --force "$dest.part" "$link" >"$TMP_DIR/pull.err" 2>&1 &
+                pid=$!
+                while kill -0 "$pid" 2>/dev/null; do
+                    progress $(( (k - 1) * 100 / n )) \
+                        "Building image $k of $n from a container registry ($(basename "$sing") pull)\n$name"
+                    sleep 1
+                done
+                if wait "$pid" && [[ -s "$dest.part" ]] && mv "$dest.part" "$dest"; then
+                    printf 'ok\t%s\t\n' "$i" >> "$res"
+                    size=$(stat -c %s "$dest")
+                else
+                    rm -f "$dest.part"
+                    printf 'failed\t%s\t%s\n' "$i" "$(grep -m1 -E 'FATAL|ERROR' "$TMP_DIR/pull.err" || tail -n 1 "$TMP_DIR/pull.err")" >> "$res"
+                fi
             fi
         else
             curl -fsSL --retry 3 --retry-delay 5 -C - -o "$dest.part" "$link" 2>"$TMP_DIR/curl.err" &
@@ -795,6 +861,14 @@ Downloaded/ready   ${#READY_IDX[@]}   in $LOCAL_DIR
 Failed downloads   ${#FAILED_IDX[@]}"
     for i in "${FAILED_IDX[@]}"; do text+=$'\n'"                     ✖ ${IMG_NAME[$i]}"; done
     text+=$'\n'"Upload             $UPLOAD_NOTE"
+    if (( ${#REGISTRY_LINES[@]} )); then
+        text+=$'\n\n'"WARNING: registry-only containers (no https:// link; built with singularity pull):"
+        for i in "${REGISTRY_LINES[@]}"; do text+=$'\n'"  ⚠ $i"; done
+    fi
+    if (( ${#SKIPPED_LINES[@]} )); then
+        text+=$'\n\n'"Modules without a downloadable image (not included, check by hand):"
+        for i in "${SKIPPED_LINES[@]}"; do text+=$'\n'"  • $i"; done
+    fi
 
     $ASSUME_YES || msg "Finished" "$text"
     clear
